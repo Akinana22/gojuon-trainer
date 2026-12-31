@@ -896,7 +896,7 @@
 
         <div class="hint-text">
           · 选择题的干扰项只在当前出题范围内部选取：优先使用你在易混淆表中勾选的关联项；未设置时自动补充同行、同列假名。<br>
-          · 易混淆关系是双向的：勾选 A 的 B 时，B 的 A 也会同步勾选；取消任意一端，两端同时解除。<br>
+          · 易混淆关系是成组联动的：同一组内的假名两两互相关联；取消勾选某个假名会使其退出该关联组，组内其余成员仍保持关联。<br>
           · 「平假名 ↔ 片假名」对应题仅在同时勾选「清音平假名」和「清音片假名」时出现，且仅适用于清音。<br>
           · 出题会优先安排已到期、错误率较高以及尚未练习过的题目，已掌握的题目权重较低但仍可能出现。
         </div>
@@ -1051,7 +1051,7 @@
         <button class="btn-ghost" id="resetAllBtn" style="padding:7px 12px;font-size:0.8rem;">清空全部</button>
       </div>
       <div class="hint-text" style="margin-top:0;margin-bottom:12px;">
-        所有易混淆项初始均不勾选。勾选任意一项会建立双向关联，取消任意一端都会同时解除关联；未关联时干扰项自动回退到同行、同列。
+        所有易混淆项初始均不勾选。同一组内的假名会两两互相关联：例如给「わ」勾选「ね」和「れ」后，「ね」与「れ」也会自动互相关联；给已有分组的假名勾选新成员时，两个小组合并后全部两两关联。取消勾选某个假名会让它退出当前关联组，组内其余成员仍保持两两关联；未关联时干扰项自动回退到同行、同列。
       </div>
 
       <div class="confusable-layout">
@@ -1369,29 +1369,74 @@ function normalizeSettings(raw) {
   };
 }
 
-// 只保存无向边：任何单向数据都会被补全为对称关系
-function normalizeConfusable(raw) {
+// 仅用于比较原始数据是否已经是归一化结构（不补全隐含关系）
+function canonicalizeConfusable(raw) {
   const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   KANA_RANGES.forEach(range => {
-    const src = raw && typeof raw === 'object' ? raw[range.id] : null;
+    const src = raw[range.id];
     if (!src || typeof src !== 'object' || Array.isArray(src)) return;
     const valid = new Set(range.entries.map(e => e.kana));
-    const edges = {};
+    const map = {};
+    Object.keys(src).sort().forEach(a => {
+      if (!valid.has(a) || !Array.isArray(src[a])) return;
+      const list = [...new Set(src[a].filter(b => typeof b === 'string' && b !== a && valid.has(b)))].sort();
+      if (list.length) map[a] = list;
+    });
+    if (Object.keys(map).length) out[range.id] = map;
+  });
+  return out;
+}
+
+// 易混淆关系是等价组：每个连通分量的成员两两互相关联
+function normalizeConfusable(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  KANA_RANGES.forEach(range => {
+    const src = raw[range.id];
+    if (!src || typeof src !== 'object' || Array.isArray(src)) return;
+    const valid = new Set(range.entries.map(e => e.kana));
+    const adjacency = {};
+    const addNode = kana => { if (!adjacency[kana]) adjacency[kana] = new Set(); };
+
     Object.keys(src).forEach(a => {
       if (!valid.has(a)) return;
       const list = Array.isArray(src[a]) ? src[a] : [];
       list.forEach(b => {
         if (typeof b !== 'string' || b === a || !valid.has(b)) return;
-        if (!edges[a]) edges[a] = new Set();
-        if (!edges[b]) edges[b] = new Set();
-        edges[a].add(b);
-        edges[b].add(a);
+        addNode(a);
+        addNode(b);
+        adjacency[a].add(b);
+        adjacency[b].add(a);
       });
     });
-    const map = {};
-    Object.keys(edges).sort().forEach(k => {
-      if (edges[k].size) map[k] = [...edges[k]].sort();
+
+    const memberMap = {};
+    const visited = new Set();
+    Object.keys(adjacency).sort().forEach(start => {
+      if (visited.has(start)) return;
+      const group = [];
+      const stack = [start];
+      visited.add(start);
+      while (stack.length) {
+        const cur = stack.pop();
+        group.push(cur);
+        adjacency[cur].forEach(next => {
+          if (!visited.has(next)) {
+            visited.add(next);
+            stack.push(next);
+          }
+        });
+      }
+      if (group.length < 2) return;
+      group.sort();
+      group.forEach(member => {
+        memberMap[member] = group.filter(other => other !== member);
+      });
     });
+
+    const map = {};
+    Object.keys(memberMap).sort().forEach(member => { map[member] = memberMap[member]; });
     if (Object.keys(map).length) out[range.id] = map;
   });
   return out;
@@ -1551,13 +1596,21 @@ function buildSyncPayload(s = state) {
 }
 
 let legacyMigrated = false;
+let confusableRepaired = false;
 let stateRevision = 0;
 
 function loadState() {
   let saved = null;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) saved = normalizeStateObject(JSON.parse(raw));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      saved = normalizeStateObject(parsed);
+      const rawConfusable = canonicalizeConfusable(parsed && parsed.confusable);
+      if (JSON.stringify(rawConfusable) !== JSON.stringify(saved.confusable)) {
+        confusableRepaired = true;
+      }
+    }
   } catch (e) {
     saved = null;
   }
@@ -1611,16 +1664,48 @@ function buildConfusableWorkingMap(rangeId) {
   return working;
 }
 
+function getWorkingGroup(workingMap, char) {
+  const group = new Set([char]);
+  const peers = workingMap[char];
+  if (peers) peers.forEach(k => { if (k !== char) group.add(k); });
+  return group;
+}
+
+function setWorkingGroupClique(workingMap, group) {
+  const members = [...group];
+  members.forEach(member => {
+    if (!workingMap[member]) workingMap[member] = new Set();
+    else workingMap[member].clear();
+  });
+  members.forEach(member => {
+    members.forEach(other => {
+      if (other !== member) workingMap[member].add(other);
+    });
+  });
+}
+
 function setWorkingRelation(workingMap, a, b, enabled) {
+  if (!a || !b || a === b) return;
   if (!workingMap[a]) workingMap[a] = new Set();
   if (!workingMap[b]) workingMap[b] = new Set();
+
   if (enabled) {
-    workingMap[a].add(b);
-    workingMap[b].add(a);
-  } else {
+    // 合并两个关联组，组内所有成员两两互相关联
+    const merged = new Set([...getWorkingGroup(workingMap, a), ...getWorkingGroup(workingMap, b)]);
+    setWorkingGroupClique(workingMap, merged);
+    return;
+  }
+
+  // 取消勾选：b 退出当前关联组，组内其余成员继续保持两两关联
+  const group = getWorkingGroup(workingMap, a);
+  if (!group.has(b)) {
     workingMap[a].delete(b);
     workingMap[b].delete(a);
+    return;
   }
+  group.delete(b);
+  workingMap[b].clear();
+  setWorkingGroupClique(workingMap, group);
 }
 
 function workingMapToConfusable(workingMap) {
@@ -2226,10 +2311,18 @@ function renderEditorForChar(char) {
       const k = cb.dataset.char;
       if (k === char) return;
       setWorkingRelation(workingMap, char, k, cb.checked);
-      const countEl = document.getElementById('linkedCount');
-      if (countEl) countEl.textContent = workingMap[char].size;
+      syncEditorCheckboxes(char);
     });
   });
+}
+
+function syncEditorCheckboxes(char) {
+  const selected = workingMap[char] || new Set();
+  modalEditor.querySelectorAll('input[type="checkbox"][data-char]').forEach(cb => {
+    cb.checked = selected.has(cb.dataset.char);
+  });
+  const countEl = document.getElementById('linkedCount');
+  if (countEl) countEl.textContent = selected.size;
 }
 
 modalRangeSelect.onchange = () => loadWorkingRange(modalRangeSelect.value);
@@ -3947,7 +4040,7 @@ document.addEventListener('visibilitychange', () => {
    15. 初始化
    ============================================================ */
 function initApp() {
-  if (legacyMigrated) saveState(false);
+  if (legacyMigrated || confusableRepaired) saveState(false);
   syncSettingsUI();
   tokenInput.value = getToken();
   gistIdInput.value = state.sync.gistId;
